@@ -80,9 +80,11 @@ The import is idempotent and never touches personal vocabulary; publishing makes
 ### Step 6: Keep the Render Backend Awake (Free Tier)
 Render spins down a free web service after **15 minutes without inbound traffic**, and the next request waits about a minute while it starts again ([Render docs](https://render.com/docs/free)). To avoid that cold start:
 
-1. Create a free job on [cron-job.org](https://console.cron-job.org/signup) that requests `https://<render-service>.onrender.com/api/v1/health` **every 10 minutes**. Ten minutes leaves room for one missed or delayed ping before the 15-minute limit.
+1. On [cron-job.org](https://console.cron-job.org/), configure a GET request to `https://<render-service>.onrender.com/api/v1/health` **every 5 minutes**. Use `*/5 0-2,6-23 * * *` in `Asia/Ho_Chi_Minh` to preserve the 03:00–06:00 break. Expect a cold start after that break. During scheduled hours one missed run leaves 10 minutes between requests.
 2. Ping `/api/v1/health`, not `/api/v1/health/database`, so the job does not keep Neon compute awake.
 3. Free instance hours are **750 per workspace per month**. One service awake all month uses at most 744, so keep only **one** free service pinged around the clock; if the hours run out, Render suspends every free service until the next month.
+
+If startup delays return, check that the job is enabled and compare its execution history with Render logs for `GET /api/v1/health`. Look for gaps of 15 minutes or more and service restarts. A [cron-job.org timeout](https://cron-job.org/en/faq/) after 30 seconds can occur during startup even if the request reached Render. Check the next run for HTTP 200 and `{"status":"ok"}`.
 
 Free web services cannot send traffic on ports 25, 465 or 587, so SMTP email (`EMAIL_PROVIDER=gmail_smtp`) fails on Render free. Use `brevo` or `resend`, which send over HTTPS.
 

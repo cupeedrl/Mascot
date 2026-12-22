@@ -5,10 +5,12 @@ import test from "node:test";
 import {
   ApiError,
   createVocabulary,
+  getCurrentUser,
   invalidateBackendReadiness,
   login,
   register,
   setAccessToken,
+  setUnauthorizedHandler,
   waitForBackendReady,
 } from "../src/api/client.ts";
 import {
@@ -80,6 +82,78 @@ test("bounded warm-up ends with a friendly timeout", async () => {
       /mất nhiều thời gian hơn dự kiến/.test(error.message),
   );
   assert.equal(attempts, 3);
+});
+
+test("fast gateway failures allow a minute for Render to wake up", async () => {
+  let elapsed = 0;
+  const result = await runBackendWarmup(
+    async () => {
+      if (elapsed < 60_000) throw new ApiError(503, "Starting");
+    },
+    { now: () => elapsed, sleep: async (ms) => { elapsed += ms; } },
+  );
+  assert.ok(result.totalWarmupMs >= 60_000 && result.totalWarmupMs <= 65_000);
+});
+
+test("slow probes count toward the wait and time out without extra sleeps", async () => {
+  let elapsed = 0;
+  let attempts = 0;
+  await assert.rejects(
+    runBackendWarmup(
+      async () => {
+        attempts += 1;
+        elapsed += 5_000;
+        throw new ApiError(0, "Timeout", undefined, "timeout");
+      },
+      { now: () => elapsed, sleep: async (ms) => { elapsed += ms; } },
+    ),
+    (error: unknown) =>
+      error instanceof BackendWarmupTimeoutError && error.retryCount === attempts - 1,
+  );
+  assert.equal(elapsed, 75_000);
+});
+
+test("a loading page retries anonymously before an authenticated session restore", async (t) => {
+  invalidateBackendReadiness();
+  setAccessToken("test-session");
+  t.after(() => {
+    setAccessToken(null);
+    invalidateBackendReadiness();
+  });
+  let probes = 0;
+  t.mock.method(globalThis, "fetch", async (input: RequestInfo | URL, init?: RequestInit) => {
+    const auth = new Headers(init?.headers).get("Authorization");
+    if (String(input).endsWith("/health/database")) {
+      assert.equal(auth, null);
+      if (++probes === 1) return new Response("<html>Starting</html>");
+      return jsonResponse({ status: "ok", database: "reachable" });
+    }
+    assert.ok(String(input).endsWith("/auth/me"));
+    assert.equal(auth, "Bearer test-session");
+    return jsonResponse({ id: "learner" });
+  });
+  assert.equal((await getCurrentUser()).id, "learner");
+  assert.equal(probes, 2);
+});
+
+test("an access denial on a public probe cannot sign the user out", async (t) => {
+  invalidateBackendReadiness();
+  setAccessToken("test-session");
+  let cleared = false;
+  setUnauthorizedHandler(() => { cleared = true; });
+  t.after(() => {
+    setUnauthorizedHandler(null);
+    setAccessToken(null);
+    invalidateBackendReadiness();
+  });
+  let status = 401;
+  t.mock.method(globalThis, "fetch", async () => jsonResponse({}, status));
+  for (status of [401, 403]) {
+    await assert.rejects(getCurrentUser(), (error: unknown) =>
+      error instanceof Error && error.message.includes(String(status)) &&
+      !shouldClearAuthenticationOnRestoreFailure(error));
+  }
+  assert.equal(cleared, false);
 });
 
 test("transient classification includes network, timeout, and gateway startup failures", () => {

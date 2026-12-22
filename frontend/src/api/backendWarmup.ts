@@ -22,10 +22,12 @@ interface RunBackendWarmupOptions extends BackendWarmupOptions {
 
 export class BackendWarmupTimeoutError extends Error {
   public readonly code = "BACKEND_WARMUP_TIMEOUT";
+  public readonly retryCount: number;
 
-  constructor() {
+  constructor(retryCount = 0) {
     super("Máy chủ mất nhiều thời gian hơn dự kiến. Vui lòng thử lại.");
     this.name = "BackendWarmupTimeoutError";
+    this.retryCount = retryCount;
   }
 }
 
@@ -59,15 +61,15 @@ function abortError(): DOMException {
 function defaultSleep(delayMs: number, signal?: AbortSignal): Promise<void> {
   if (signal?.aborted) return Promise.reject(abortError());
   return new Promise((resolve, reject) => {
-    const timer = globalThis.setTimeout(resolve, delayMs);
-    signal?.addEventListener(
-      "abort",
-      () => {
-        globalThis.clearTimeout(timer);
-        reject(abortError());
-      },
-      { once: true },
-    );
+    const timer = globalThis.setTimeout(() => {
+      signal?.removeEventListener("abort", cancel);
+      resolve();
+    }, delayMs);
+    function cancel() {
+      globalThis.clearTimeout(timer);
+      reject(abortError());
+    }
+    signal?.addEventListener("abort", cancel, { once: true });
   });
 }
 
@@ -77,14 +79,20 @@ function statusForAttempt(attempt: number): BackendWarmupStatus {
   return "almost_ready";
 }
 
+// Leave time for a full Render startup even when the gateway fails immediately.
+// Space attempts from the start of each probe, including time spent in flight.
+export const HEALTH_REQUEST_TIMEOUT_MS = 5_000;
+const PROBE_INTERVALS_MS = [0, 2_000, ...Array<number>(13).fill(HEALTH_REQUEST_TIMEOUT_MS)];
+
 export async function runBackendWarmup(
   probe: (signal?: AbortSignal) => Promise<void>,
   options: RunBackendWarmupOptions = {},
 ): Promise<{ retryCount: number; totalWarmupMs: number }> {
-  const delaysMs = options.delaysMs ?? [0, 2_000, 4_000, 6_000, 8_000];
+  const delaysMs = options.delaysMs ?? PROBE_INTERVALS_MS;
   const sleep = options.sleep ?? defaultSleep;
   const now = options.now ?? Date.now;
   const startedAt = now();
+  let lastProbeAt = startedAt;
 
   for (let attempt = 0; attempt < delaysMs.length; attempt += 1) {
     if (options.signal?.aborted) throw abortError();
@@ -93,16 +101,17 @@ export async function runBackendWarmup(
       retryCount: attempt,
       elapsedMs: now() - startedAt,
     });
-    if (delaysMs[attempt] > 0) {
-      await sleep(delaysMs[attempt], options.signal);
-    }
+    const waitMs = lastProbeAt + delaysMs[attempt] - now();
+    if (waitMs > 0) await sleep(waitMs, options.signal);
+    if (options.signal?.aborted) throw abortError();
+    lastProbeAt = now();
     try {
       await probe(options.signal);
       return { retryCount: attempt, totalWarmupMs: now() - startedAt };
     } catch (error) {
       if (options.signal?.aborted || isAbortError(error)) throw abortError();
       if (!isTransientBackendUnavailable(error)) throw error;
-      if (attempt === delaysMs.length - 1) throw new BackendWarmupTimeoutError();
+      if (attempt === delaysMs.length - 1) throw new BackendWarmupTimeoutError(attempt);
     }
   }
 
@@ -112,7 +121,7 @@ export async function runBackendWarmup(
 export function warmupStatusMessage(status: BackendWarmupStatus): string {
   if (status === "connecting") return "Đang kết nối tới máy chủ…";
   if (status === "starting") {
-    return "Máy chủ đang khởi động. Quá trình này có thể mất vài giây.";
+    return "Máy chủ đang khởi động. Lần đầu có thể mất khoảng một phút.";
   }
-  return "Máy chủ sắp sẵn sàng…";
+  return "Mascot vẫn đang kết nối. Bạn không cần tải lại trang.";
 }

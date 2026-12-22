@@ -7,6 +7,7 @@ import {
 import { persistAccessToken, readAccessToken } from "../auth/sessionStorage.ts";
 import {
   BackendWarmupTimeoutError,
+  HEALTH_REQUEST_TIMEOUT_MS,
   isTransientBackendUnavailable,
   runBackendWarmup,
   type BackendWarmupOptions,
@@ -91,6 +92,7 @@ export function setUnauthorizedHandler(handler: (() => void) | null): void {
 
 interface RequestOptions {
   timeoutMs?: number;
+  anonymous?: boolean;
 }
 
 async function readApiError(response: Response): Promise<ApiError> {
@@ -128,7 +130,7 @@ async function request<T>(
   if (init.body) {
     headers.set("Content-Type", "application/json");
   }
-  if (accessToken) {
+  if (accessToken && !options.anonymous) {
     headers.set("Authorization", `Bearer ${accessToken}`);
   }
 
@@ -168,6 +170,10 @@ async function request<T>(
   }
 
   if (!response.ok) {
+    // A gateway denying a public probe cannot invalidate a stored session.
+    if (options.anonymous && (response.status === 401 || response.status === 403)) {
+      throw new Error(`Public endpoint access denied (HTTP ${response.status})`);
+    }
     throw await readApiError(response);
   }
 
@@ -178,7 +184,6 @@ async function request<T>(
 }
 
 const BACKEND_READY_CACHE_MS = 60_000;
-const HEALTH_REQUEST_TIMEOUT_MS = 5_000;
 const AUTH_REQUEST_TIMEOUT_MS = 12_000;
 
 interface SharedWarmup {
@@ -196,6 +201,22 @@ function recordWarmup(event: string, fields: Record<string, number>): void {
   console.info("Mascot backend warm-up", { event, ...fields });
 }
 
+async function probeBackend(signal?: AbortSignal): Promise<void> {
+  // Public readiness check. Avoid a CORS preflight when restoring a saved session.
+  try {
+    const health = await request<{ database?: string } | null>(
+      "/health/database",
+      { method: "GET", signal },
+      { timeoutMs: HEALTH_REQUEST_TIMEOUT_MS, anonymous: true },
+    );
+    if (health?.database === "reachable") return;
+  } catch (error) {
+    // A host may serve an HTML loading page before the API is listening.
+    if (!(error instanceof SyntaxError)) throw error;
+  }
+  throw new ApiError(503, "Máy chủ đang khởi động.");
+}
+
 function createSharedWarmup(): SharedWarmup {
   const flow: SharedWarmup = {
     controller: new AbortController(),
@@ -206,13 +227,7 @@ function createSharedWarmup(): SharedWarmup {
   };
   recordWarmup("backend_warmup_started", { retry_count: 0, total_warmup_ms: 0 });
   flow.promise = runBackendWarmup(
-    async (signal) => {
-      await request(
-        "/health/database",
-        { method: "GET", signal },
-        { timeoutMs: HEALTH_REQUEST_TIMEOUT_MS },
-      );
-    },
+    probeBackend,
     {
       signal: flow.controller.signal,
       onProgress: (progress) => {
@@ -232,7 +247,7 @@ function createSharedWarmup(): SharedWarmup {
     .catch((error) => {
       if (error instanceof BackendWarmupTimeoutError) {
         recordWarmup("backend_warmup_timeout", {
-          retry_count: 4,
+          retry_count: error.retryCount,
           total_warmup_ms: Date.now() - flow.startedAt,
         });
       }

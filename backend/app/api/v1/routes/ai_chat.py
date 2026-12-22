@@ -17,7 +17,6 @@ from sqlalchemy import select
 from sqlalchemy.orm import joinedload
 
 from app.ai.action_tokens import issue_action_token
-from app.ai.chat_agent import run_chat_agent
 from app.ai.chat_schema import AgentTrace
 from app.ai.chat_stream import stream_events_to
 from app.ai.token_usage import current_token_usage, token_usage_scope, tracks_token_usage
@@ -313,6 +312,10 @@ def _run_chat_turn(
 
     # 5. Call AI Chat Agent & Map Errors safely
     try:
+        # Keep graph initialization off the API startup path. Python caches
+        # this import after the first chat turn for both chat routes.
+        from app.ai.chat_agent import run_chat_agent
+
         agent_result = run_chat_agent(
             provider=provider,
             messages=turn.full_messages,
